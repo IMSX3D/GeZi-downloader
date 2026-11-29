@@ -254,6 +254,26 @@ namespace GeZi.SelfTest
             Check("part.unknown_size_silent",
                 !unknown.Any(i => i.Kind == PartSeriesIssueKind.SizeMismatch),
                 string.Join(" | ", unknown.Select(i => i.Message).ToArray()));
+
+            // ---- 同一组分卷散在不同目录（K7866 那次：E:\GAME 与 E:\GAME\K7866）----
+            var split = PartSeriesCheck.AnalyzeLocations(new[]
+            {
+                new PartFileLocation("K7866.part01.rar", @"E:\GAME\K7866"),
+                new PartFileLocation("K7866.part11.rar", @"E:\GAME"),
+            });
+            Check("part.detect_split_dirs",
+                split.Any(i => i.Kind == PartSeriesIssueKind.SplitDirectories),
+                string.Join(" | ", split.Select(i => i.Message).ToArray()));
+
+            // ---- 同一目录（大小写/尾部斜杠不同）不算被拆开 ----
+            var same = PartSeriesCheck.AnalyzeLocations(new[]
+            {
+                new PartFileLocation("K7866.part01.rar", @"E:\GAME\K7866"),
+                new PartFileLocation("K7866.part02.rar", @"E:\GAME\K7866\"),
+                new PartFileLocation("K7866.part03.rar", @"e:\game\k7866"),
+            });
+            Check("part.same_dir_silent", same.Count == 0,
+                string.Join(" | ", same.Select(i => i.Message).ToArray()));
         }
 
 

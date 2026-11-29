@@ -37,6 +37,9 @@ namespace GeZi.Core.Support
 
         /// <summary>编号不是从 1 开始：缺前面的卷，解压同样会失败。</summary>
         NoFirstPart,
+
+        /// <summary>同一组分卷被放到了不同目录 —— 分卷包必须整组在同一目录里才能解压。</summary>
+        SplitDirectories,
     }
 
     /// <summary>分卷检查的一条结论（人话，直接可以进日志/弹窗）。</summary>
@@ -64,6 +67,19 @@ namespace GeZi.Core.Support
         {
             Name = name;
             Size = size;
+        }
+    }
+
+    /// <summary>参与「目录一致性」检查的一项：文件名 + 它将被写入（或已存在）的目录。</summary>
+    public struct PartFileLocation
+    {
+        public string Name;
+        public string Dir;
+
+        public PartFileLocation(string name, string dir)
+        {
+            Name = name;
+            Dir = dir;
         }
     }
 
@@ -258,6 +274,69 @@ namespace GeZi.Core.Support
 
             return issues;
         }
+
+        /// <summary>
+        /// 检查「同一组分卷是否被放到了不同目录」。
+        ///
+        /// <para>
+        /// 2026-11-29 现场：<c>K7866.part01~10</c> 在 <c>E:\GAME\K7866</c>，
+        /// 而 <c>part11/12/13/20/23</c> 被下到了 <c>E:\GAME</c>（下载目录改过一次）。
+        /// 单看每个文件都没问题，但**整组不在一处 = 解压必然找不到卷**。
+        /// 用户最后是自己发现的，程序从头到尾没提醒过。
+        /// </para>
+        /// <para>
+        /// 这里只做**检测与提示**，不替用户搬文件：归并到哪个目录是用户的决定
+        /// （可能故意把大分卷放别的盘）。
+        /// </para>
+        /// </summary>
+        public static IReadOnlyList<PartSeriesIssue> AnalyzeLocations(IEnumerable<PartFileLocation> files)
+        {
+            var issues = new List<PartSeriesIssue>();
+            if (files == null) return issues;
+
+            var groups = new Dictionary<string, List<PartFileLocation>>(StringComparer.OrdinalIgnoreCase);
+            foreach (PartFileLocation f in files)
+            {
+                string key;
+                int num;
+                if (!TryParse(f.Name, out key, out num)) continue;
+                if (string.IsNullOrEmpty(f.Dir)) continue;
+                List<PartFileLocation> list;
+                if (!groups.TryGetValue(key, out list))
+                {
+                    list = new List<PartFileLocation>();
+                    groups[key] = list;
+                }
+                list.Add(f);
+            }
+
+            foreach (var kv in groups)
+            {
+                if (kv.Value.Count < 2) continue;
+                var dirs = new List<string>();
+                foreach (var f in kv.Value)
+                {
+                    string full;
+                    try { full = System.IO.Path.GetFullPath(f.Dir).TrimEnd('\\', '/'); }
+                    catch { full = (f.Dir ?? "").TrimEnd('\\', '/'); }
+                    if (!dirs.Contains(full, StringComparer.OrdinalIgnoreCase)) dirs.Add(full);
+                }
+                if (dirs.Count < 2) continue;
+                issues.Add(new PartSeriesIssue
+                {
+                    SeriesKey = kv.Key,
+                    DisplayName = kv.Value[0].Name,
+                    Kind = PartSeriesIssueKind.SplitDirectories,
+                    Message = string.Format(
+                        "{0}：同一组分卷被分到了 {1} 个目录（{2}）。\n"
+                        + "分卷包必须整组在同一个目录里，否则解压时会报「找不到下一卷」。"
+                        + "建议把这一组统一放到一个目录再解压。",
+                        kv.Value[0].Name, dirs.Count, string.Join("、", dirs.ToArray())),
+                });
+            }
+            return issues;
+        }
+
 
         /// <summary>把 [2,3,7] 拼成「02、03、07」。</summary>
         private static string JoinNumbers(IList<int> nums)

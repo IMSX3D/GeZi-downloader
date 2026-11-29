@@ -1042,6 +1042,32 @@ namespace GeZi
         }
 
 
+        /// <summary>
+        /// 分卷**目录一致性**检查：同一组分卷被放到了不同目录时提示。
+        ///
+        /// <para>与 <see cref="CheckPartSeries"/>（缺卷/大小/编号）互补：那个看"这一组里有什么"，
+        /// 这个看"这一组落在哪"。K7866 那次就是后半类问题 —— 文件都下对了，
+        /// 但 part01~10 在 <c>E:\GAME\K7866</c>、part11/12/13 在 <c>E:\GAME</c>，整组解不了压。</para>
+        /// </summary>
+        private void CheckPartSeriesDirs(IEnumerable<PartFileLocation> locations)
+        {
+            try
+            {
+                var list = locations != null ? locations.ToList() : new List<PartFileLocation>();
+                if (list.Count < 2) return;
+                var issues = PartSeriesCheck.AnalyzeLocations(list);
+                if (issues.Count == 0) return;
+                foreach (var i in issues) LogDetail("[分卷检查] " + i.Message);
+                Log(string.Format("分卷检查：有 {0} 组分卷被分到了不同目录，解压会找不到卷——"
+                    + "建议整组放回同一个目录（明细见日志）。", issues.Count));
+            }
+            catch (Exception ex)
+            {
+                LogDetail("[分卷检查] 目录检查跳过（出错）：" + ex.Message);
+            }
+        }
+
+
         private void StartDownloadFromItems(List<DownloadItem> items)
         {
             // 🚨 2026-11-29（P1）：入队前先做一次分卷连续性预检。
@@ -1135,6 +1161,11 @@ namespace GeZi
                 });
                 // 终态要靠 dest 反查这个条目，才能删掉取链时转存的临时副本。
                 TrackItemForDest(dest, item);
+            }
+            if (jobs.Count >= 2)
+            {
+                CheckPartSeriesDirs(jobs.Select(j => new PartFileLocation(
+                    j.Name, Path.GetDirectoryName(j.Dest))));
             }
             if (jobs.Count == 0)
             {
@@ -1634,6 +1665,11 @@ namespace GeZi
                     {
                         chain.SkipChunk();
                         continue;
+                    }
+                    if (jobs.Count >= 2)
+                    {
+                        CheckPartSeriesDirs(jobs.Select(j => new PartFileLocation(
+                            j.Name, Path.GetDirectoryName(j.Dest))));
                     }
 
                     // 整块一次性加进列表：30 条只触发 1 次视图刷新（见 AddTaskRows 注释）
