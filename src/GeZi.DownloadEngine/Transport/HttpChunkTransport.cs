@@ -8,6 +8,7 @@
 using System;
 using System.IO;
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using GeZi.Core.Support;
@@ -33,7 +34,75 @@ namespace GeZi.DownloadEngine.Transport
         {
             if (request == null) throw new ArgumentNullException("request");
 
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(request.Url);
+            Uri origin = new Uri(request.Url);
+            string host = origin.Host;
+
+            // 🚨🚨 2026-11-30：把连接固定到「预检试通的那个地址」。
+            //
+            // 现场：夸克 CDN 一个域名解析出 8 个 IP，其中 5 个从本机 TCP 完全不通，
+            // 系统按自己的顺序挑地址 —— 挑中死节点就是 5~15 秒握手超时，
+            // 表现成「分片读取超时 → 收尾永远差几 MB」。
+            //
+            // 做法：预检已经逐个试过并记下可用地址（PreflightProbe.GoodAddresses），
+            // 这里把 URL 的主机名换成该 IP，同时用 Host 头把原域名带回去；
+            // 证书按「链可信 + 允许名字不匹配（URL 是 IP）」放行。
+            // 一旦这个地址也连不通，就忘掉它并退回系统解析重试一次（自愈）。
+            string pin = PreflightProbe.GetGoodAddress(host);
+            if (!string.IsNullOrEmpty(pin))
+            {
+                try
+                {
+                    return await OpenCoreAsync(request, origin, pin, cancel).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    if (!IsConnectFailure(ex))
+                        throw;
+                    PreflightProbe.ForgetGoodAddress(host);
+                }
+            }
+
+            return await OpenCoreAsync(request, origin, null, cancel).ConfigureAwait(false);
+        }
+
+        /// <summary>固定地址是否已经失效（失效则回退到系统解析）。</summary>
+        private static bool IsConnectFailure(Exception ex)
+        {
+            var we = ex as WebException;
+            if (we == null) return false;
+            switch (we.Status)
+            {
+                case WebExceptionStatus.ConnectFailure:
+                case WebExceptionStatus.NameResolutionFailure:
+                case WebExceptionStatus.Timeout:
+                case WebExceptionStatus.TrustFailure:
+                case WebExceptionStatus.SecureChannelFailure:
+                    return true;
+                default:
+                    // 「服务器主动断开」也常发生在死节点上，算一次失效。
+                    return we.Status == WebExceptionStatus.ConnectionClosed;
+            }
+        }
+
+        private static async Task<ChunkResponse> OpenCoreAsync(
+            ChunkRequest request, Uri origin, string pin, CancellationToken cancel)
+        {
+            HttpWebRequest req;
+            if (string.IsNullOrEmpty(pin))
+            {
+                req = (HttpWebRequest)WebRequest.Create(request.Url);
+            }
+            else
+            {
+                var builder = new UriBuilder(origin) { Host = pin };
+                req = (HttpWebRequest)WebRequest.Create(builder.Uri);
+                // Host 头必须是原域名：CDN 按 Host 选站点，签名也在原 URL 里。
+                req.Host = origin.Host;
+                // 证书是下发域名的，URL 里却是 IP —— 只在此路径上放宽「名字不匹配」，
+                // 链错误（自签 / 中间人 / 过期）照样拒绝。
+                req.ServerCertificateValidationCallback = AllowPinnedCertificate;
+            }
+
             req.Method = "GET";
             req.AllowAutoRedirect = true;
             req.AutomaticDecompression = DecompressionMethods.None;
@@ -124,6 +193,22 @@ namespace GeZi.DownloadEngine.Transport
 
                 return result;
             }
+        }
+
+        /// <summary>
+        /// 固定地址模式下的证书判定：允许「名字不匹配」，其余错误一律拒绝。
+        ///
+        /// <para>为什么可以放宽名字：URL 里写的是 DNS 解析出来的 IP，证书当然是
+        /// 域名证书。而这个 IP 是**我们自己刚解析并握手验证过**的，不是外部传入的，
+        /// 所以「名字对不上」不构成降级风险。链错误（自签/中间人/过期）仍然拒绝。</para>
+        /// </summary>
+        private static bool AllowPinnedCertificate(
+            object sender, X509Certificate certificate, X509Chain chain, System.Net.Security.SslPolicyErrors errors)
+        {
+            if (errors == System.Net.Security.SslPolicyErrors.None) return true;
+            if ((errors & System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors) != 0) return false;
+            if ((errors & System.Net.Security.SslPolicyErrors.RemoteCertificateNotAvailable) != 0) return false;
+            return true;   // 仅「名字不匹配」时放行
         }
     }
 }

@@ -39,6 +39,39 @@ namespace GeZi.DownloadEngine.Transport
         private static readonly int[] BackoffMs = { 400, 1200, 3000 };
 
         /// <summary>
+        /// 预检通过的「主机名 → 可用 IP」。供取流层固定连接地址用。
+        ///
+        /// <para>🚨 2026-11-30：夸克 CDN 一个域名 8 个 IP 里有 5 个从本机完全不通，
+        /// 系统按自己的顺序挑地址，挑中死节点就握手超时。预检已经逐个试过，
+        /// 这里把「试通的那个地址」记下来，取流层直接连它，绕开死节点。</para>
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> GoodAddresses =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>取某个主机名最近一次预检通过的地址（没有返回 <c>null</c>）。</summary>
+        public static string GetGoodAddress(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return null;
+            string ip;
+            return GoodAddresses.TryGetValue(host, out ip) ? ip : null;
+        }
+
+        /// <summary>记下一个可用地址。</summary>
+        private static void RememberGoodAddress(string host, IPAddress addr)
+        {
+            if (string.IsNullOrWhiteSpace(host) || addr == null) return;
+            GoodAddresses[host] = addr.ToString();
+        }
+
+        /// <summary>忘记某个主机的地址（连不通时由取流层调用，下次回退到系统解析）。</summary>
+        public static void ForgetGoodAddress(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return;
+            string ignored;
+            GoodAddresses.TryRemove(host, out ignored);
+        }
+
+        /// <summary>
         /// 预检目标地址是否可达。
         /// </summary>
         /// <param name="url">下载直链。</param>
@@ -150,10 +183,11 @@ namespace GeZi.DownloadEngine.Transport
             // 任意一个握手成功就算通过。死的地址不再拖累整体判定。
             if (addrs != null && addrs.Length > 0)
             {
-                TcpClient winner = await ConnectAnyAsync(addrs, port, cancel).ConfigureAwait(false);
-                if (winner != null)
+                IPAddress ok = await ConnectAnyAsync(addrs, port, cancel).ConfigureAwait(false);
+                if (ok != null)
                 {
-                    try { winner.Close(); } catch { }
+                    // 记下试通的地址：取流层会直接连它，不再让系统随机挑。
+                    RememberGoodAddress(host, ok);
                     return null;
                 }
                 return "连接超时（" + TcpTimeoutMs + " 毫秒内未握手成功，已试 "
@@ -165,10 +199,10 @@ namespace GeZi.DownloadEngine.Transport
         }
 
         /// <summary>
-        /// 对一组地址并发握手，返回第一个连上的 <see cref="TcpClient"/>（其余自行关闭）。
+        /// 对一组地址并发握手，返回第一个连上的地址（连接随即关闭）。
         /// 总预算仍是 <see cref="TcpTimeoutMs"/>：全部失败/超时返回 <c>null</c>。
         /// </summary>
-        private static async Task<TcpClient> ConnectAnyAsync(
+        private static async Task<IPAddress> ConnectAnyAsync(
             IPAddress[] addrs, int port, CancellationToken cancel)
         {
             var clients = new List<TcpClient>();
@@ -177,7 +211,7 @@ namespace GeZi.DownloadEngine.Transport
                 // 🚨 必须「第一个连上就返回」，不能等全部完成：
                 //   死地址每个都要耗满自己的超时，等全部完成就等于把总预算耗光，
                 //   于是「3 个 24ms 就能连上」也会被判成超时（实测踩到）。
-                var winner = new TaskCompletionSource<TcpClient>();
+                var winner = new TaskCompletionSource<IPAddress>();
                 foreach (IPAddress a in addrs)
                 {
                     TcpClient c = new TcpClient(a.AddressFamily);
@@ -187,21 +221,19 @@ namespace GeZi.DownloadEngine.Transport
                     one.ContinueWith(t =>
                     {
                         if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
-                            winner.TrySetResult(t.Result);
+                            winner.TrySetResult(addr);
                     }, TaskContinuationOptions.ExecuteSynchronously);
                 }
 
                 Task done = await Task.WhenAny(winner.Task, Task.Delay(TcpTimeoutMs, cancel)).ConfigureAwait(false);
                 if (done == winner.Task)
                 {
-                    TcpClient w = await winner.Task.ConfigureAwait(false);
-                    // 输掉的那些一起关掉，别留半开连接。
+                    IPAddress ok = await winner.Task.ConfigureAwait(false);
                     foreach (TcpClient c in clients)
                     {
-                        if (ReferenceEquals(c, w)) continue;
                         try { c.Close(); } catch { }
                     }
-                    return w;
+                    return ok;
                 }
                 cancel.ThrowIfCancellationRequested();
                 return null;   // 总预算用尽
