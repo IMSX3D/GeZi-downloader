@@ -174,33 +174,37 @@ namespace GeZi.DownloadEngine.Transport
             var clients = new List<TcpClient>();
             try
             {
-                var tasks = new List<Task<TcpClient>>(addrs.Length);
+                // 🚨 必须「第一个连上就返回」，不能等全部完成：
+                //   死地址每个都要耗满自己的超时，等全部完成就等于把总预算耗光，
+                //   于是「3 个 24ms 就能连上」也会被判成超时（实测踩到）。
+                var winner = new TaskCompletionSource<TcpClient>();
                 foreach (IPAddress a in addrs)
                 {
                     TcpClient c = new TcpClient(a.AddressFamily);
                     clients.Add(c);
-                    tasks.Add(ConnectOneAsync(c, a, port, cancel));
-                }
-
-                var all = Task.WhenAll(tasks);
-                Task done = await Task.WhenAny(all, Task.Delay(TcpTimeoutMs, cancel)).ConfigureAwait(false);
-                if (done != all)
-                {
-                    cancel.ThrowIfCancellationRequested();
-                    return null;   // 总预算用尽
-                }
-
-                // 有人连上就立刻返回；全都失败时返回 null。
-                TcpClient first = null;
-                foreach (var t in tasks)
-                {
-                    if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
+                    IPAddress addr = a;
+                    Task<TcpClient> one = ConnectOneAsync(c, addr, port, cancel);
+                    one.ContinueWith(t =>
                     {
-                        first = t.Result;
-                        break;
-                    }
+                        if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
+                            winner.TrySetResult(t.Result);
+                    }, TaskContinuationOptions.ExecuteSynchronously);
                 }
-                return first;
+
+                Task done = await Task.WhenAny(winner.Task, Task.Delay(TcpTimeoutMs, cancel)).ConfigureAwait(false);
+                if (done == winner.Task)
+                {
+                    TcpClient w = await winner.Task.ConfigureAwait(false);
+                    // 输掉的那些一起关掉，别留半开连接。
+                    foreach (TcpClient c in clients)
+                    {
+                        if (ReferenceEquals(c, w)) continue;
+                        try { c.Close(); } catch { }
+                    }
+                    return w;
+                }
+                cancel.ThrowIfCancellationRequested();
+                return null;   // 总预算用尽
             }
             catch (OperationCanceledException)
             {

@@ -1016,6 +1016,94 @@ namespace GeZi
         /// 给「获取直链」对话框的「下载这些文件」按钮用。
         /// </summary>
         /// <summary>
+        /// 入队规模提示（2026-11-30，用户要求）。
+        ///
+        /// <para>
+        /// 现场：33 个 3 GiB 分卷一次性入队 → 后 25 个要排队 1~2 小时。
+        /// 而直链只有约 5 分钟有效期（<see cref="LinkLifetime.ServerSeconds"/>），
+        /// 排到时的链必然过期，开跑前都得重新取一次 —— 多打一轮 API、多一次撞
+        /// 401/限流的机会；更糟的是 CDN 一抖就是"19 个未完成"，失败会连成一片。
+        /// </para>
+        /// <para>
+        /// 这里按**当前实测总速度**估算"最后一个要等多久"，超阈值就建议分批。
+        /// 只提示、不拦截：用户完全可能就是想一次性排好去睡觉。
+        /// </para>
+        /// </summary>
+        private void WarnQueueSize(int addCount, long addBytes)
+        {
+            try
+            {
+                if (addCount <= 0) return;
+
+                // 当前队列里还没下完的字节数（含排队/暂停/在跑）。
+                long queuedBytes = 0;
+                int queuedCount = 0;
+                double speed = 0;
+                try
+                {
+                    foreach (var t in _tasks)
+                    {
+                        if (t == null) continue;
+                        var st = t.State;
+                        if (st == JobState.Completed || st == JobState.Failed || st == JobState.Cancelled)
+                            continue;
+                        queuedCount++;
+                        long left = t.Total - t.Done;
+                        if (left > 0) queuedBytes += left;
+                        speed += t.DisplaySpeed;
+                    }
+                }
+                catch { }
+
+                // 没有在跑的任务时没有实测速度，按经验值兜底（夸克单任务 128 路约 1.5~2 MB/s）。
+                double assumeBps = speed > 256 * 1024 ? speed : 2.0 * 1024 * 1024;
+                long allBytes = queuedBytes + Math.Max(0, addBytes);
+                double etaMin = allBytes / assumeBps / 60.0;
+
+                double perFileMin = addBytes > 0 ? (double)addBytes / addCount / assumeBps / 60.0 : 0;
+
+                // 触发条件：一次加得太多，或者排队已经明显超过直链寿命。
+                bool tooMany = addCount >= 8;
+                bool tooLong = etaMin >= 30;
+                if (!tooMany && !tooLong) return;
+
+                // 建议批量 = 30 分钟内能轮到的个数（至少 1 个）。
+                int suggest = perFileMin > 0.05 ? Math.Max(1, (int)(30.0 / perFileMin)) : addCount;
+                if (suggest > addCount) suggest = addCount;
+                int batches = suggest > 0 ? (int)Math.Ceiling((double)addCount / suggest) : 1;
+
+                string msg = string.Format(
+                    "这次要加入 {0} 个文件（共 {1}）。\n\n"
+                    + "按当前约 {2}/s 估算：队列里累计 {3}，最后一个大约要 {4} 分钟后才开始。\n"
+                    + "而直链有效期只有约 {5} 分钟 —— 排队的任务轮到时基本都已过期，"
+                    + "开跑前都得重新取一次链（多打一轮接口，更容易撞 401 / 限流），"
+                    + "而且 CDN 一抖就会成片失败。\n\n"
+                    + "建议每次加入约 {6} 个（{7} 批左右），下一批等这批快下完再加。",
+                    addCount, Util.FormatSize(addBytes),
+                    Util.FormatSize((long)assumeBps), Util.FormatSize(allBytes),
+                    Math.Round(etaMin), LinkLifetime.ServerSeconds / 60,
+                    suggest, batches);
+
+                // 明细进日志（不想看弹窗的用户翻日志也有记录）。
+                LogDetail(string.Format(
+                    "[入队规模] 本次 {0} 个 / {1}，队列累计 {2} 个 / {3}，估算最后一个等 {4} 分钟，建议每次 {5} 个",
+                    addCount, Util.FormatSize(addBytes), queuedCount, Util.FormatSize(allBytes),
+                    Math.Round(etaMin), suggest));
+
+                AppDialog.Show(this, msg, "这批文件有点多", MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                Log(string.Format("入队提示：{0} 个文件估算排队 {1} 分钟，建议每次约 {2} 个。",
+                    addCount, Math.Round(etaMin), suggest));
+            }
+            catch (Exception ex)
+            {
+                // 提示失败绝不能影响入队。
+                LogDetail("[入队规模] 估算失败（忽略）：" + ex.Message);
+            }
+        }
+
+
+        /// <summary>
         /// 分卷连续性预检：缺卷 / 重复卷 / 编号不从 1 开始 / 非末卷大小不一致。
         ///
         /// <para>纯提示：结论写进日志（明细用 LogDetail，汇总用 Log），**绝不拦截入队**。
@@ -1177,6 +1265,14 @@ namespace GeZi
             if (dupSkipped > 0)
                 Log(string.Format("已跳过 {0} 个重复文件（同一路径已有未完成任务，不会重复下载）。", dupSkipped));
 
+            // 2026-11-30：入队规模提示（一次性几十个 3GB 会把队列排到直链全过期）。
+            try
+            {
+                long addBytes = jobs.Sum(j => j.Pending != null ? j.Pending.Size : 0);
+                WarnQueueSize(jobs.Count, addBytes);
+            }
+            catch { }
+
             LogAllocation(alloc);
             // 「下载这些文件」也是**一次下载**，同样自成一个二级分组。
             // 这条路径没有 ShareFileItem，用条目里的 RelDir 顶层目录名当任务名。
@@ -1212,6 +1308,14 @@ namespace GeZi
                 Log("没有选中任何文件");
                 return;
             }
+
+            // 2026-11-30：入队规模提示（与 StartDownloadFromItems 同一套判据）。
+            try
+            {
+                var files = selected.Where(x => x != null && !x.IsDir).ToList();
+                WarnQueueSize(files.Count, files.Sum(x => x.Size));
+            }
+            catch { }
 
             // 明确告诉用户分片怎么落盘 ——
             // 用户问过「默认不是先下载引擎吗，先下载引擎有没有分片」。
