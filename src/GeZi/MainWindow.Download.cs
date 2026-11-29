@@ -1029,6 +1029,9 @@ namespace GeZi
             // 同一批里可能出现同名文件（不同目录各有一个 video.mp4）。只看磁盘时
             // 两个 dest 都还没落盘 → 会算出同一个路径 → 第二个任务被调度器当成重复丢掉。
             var takenDests = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // 🚨 2026-11-29：入队去重（P0）。同一「目标路径 + 大小」的活动任务已存在时
+            // 直接跳过并记账，而不是靠 UniquePath 悄悄改名成「名称 (1)」再下一份。
+            int dupSkipped = 0;
             for (int i = 0; i < items.Count; i++)
             {
                 var it = items[i];
@@ -1037,7 +1040,15 @@ namespace GeZi
                 try { Directory.CreateDirectory(destDir); }
                 catch (Exception ex) { Log("创建下载目录失败: " + destDir + " — " + ex.Message); continue; }
 
-                string dest = PathUtil.UniquePath(Path.Combine(destDir, PathUtil.SanitizeFileName(it.Name)), takenDests);
+                string naturalDest = Path.Combine(destDir, PathUtil.SanitizeFileName(it.Name));
+                if (HasLiveDuplicateDest(naturalDest, it.Size))
+                {
+                    dupSkipped++;
+                    Log("已在队列中，跳过重复添加：" + it.Name
+                        + "（同一路径已有未完成任务；要重新下请先取消那条任务）");
+                    continue;
+                }
+                string dest = PathUtil.UniquePath(naturalDest, takenDests);
                 var item = it;
                 jobs.Add(new DownloadJob
                 {
@@ -1091,7 +1102,15 @@ namespace GeZi
                 // 终态要靠 dest 反查这个条目，才能删掉取链时转存的临时副本。
                 TrackItemForDest(dest, item);
             }
-            if (jobs.Count == 0) { Log("没有可下载的条目。"); return; }
+            if (jobs.Count == 0)
+            {
+                Log(dupSkipped > 0
+                    ? "这些文件都已在下载队列里，无需重复添加。"
+                    : "没有可下载的条目。");
+                return;
+            }
+            if (dupSkipped > 0)
+                Log(string.Format("已跳过 {0} 个重复文件（同一路径已有未完成任务，不会重复下载）。", dupSkipped));
 
             LogAllocation(alloc);
             // 「下载这些文件」也是**一次下载**，同样自成一个二级分组。
@@ -1712,7 +1731,15 @@ namespace GeZi
                 string destDir = Path.Combine(EffectiveOutDir(), it.RelDir ?? "");
                 try { Directory.CreateDirectory(destDir); }
                 catch (Exception ex) { Log("创建下载目录失败: " + destDir + " — " + ex.Message); continue; }
-                string dest = PathUtil.UniquePath(Path.Combine(destDir, PathUtil.SanitizeFileName(it.Name)), takenDests);
+                // 🚨 2026-11-29：与 StartDownloadFromItems 同一道入队去重（分享/转存路径）。
+                string naturalDest = Path.Combine(destDir, PathUtil.SanitizeFileName(it.Name));
+                if (HasLiveDuplicateDest(naturalDest, it.Size))
+                {
+                    Log("已在队列中，跳过重复添加：" + it.Name
+                        + "（同一路径已有未完成任务；要重新下请先取消那条任务）");
+                    continue;
+                }
+                string dest = PathUtil.UniquePath(naturalDest, takenDests);
                 var item = it;   // 闭包捕获：每次循环一个新变量，避免所有回调指向同一个
                 jobs.Add(new DownloadJob
                 {

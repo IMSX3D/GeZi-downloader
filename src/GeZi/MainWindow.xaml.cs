@@ -1577,7 +1577,7 @@ namespace GeZi
                 get => _checked;
                 set { _checked = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsChecked))); }
             }
-            public string Display { get; }
+            public string Display { get; private set; }
 
             /// <summary>文件名（行模板的主文本）。</summary>
             public string FileName { get; }
@@ -1586,7 +1586,7 @@ namespace GeZi
             public string SubText { get; }
 
             /// <summary>右侧状态标记：不可续传时显示 ResumePolicy 给的徽章文字，否则空串。</summary>
-            public string BadgeText { get; }
+            public string BadgeText { get; private set; }
 
             // ---- 2026-11-05：按日期分组（今天 / 昨天 / 更早）----
 
@@ -1654,6 +1654,33 @@ namespace GeZi
 
             /// <summary>不可续传时的完整原因 + 下一步（鼠标悬停显示）。</summary>
             public string TipText { get; private set; }
+
+            /// <summary>
+            /// 标记成「正在下载中」：同一个目标文件已经有活任务在跑。
+            ///
+            /// <para>为什么需要单独一个入口：<see cref="CanResumeValue"/> 来自
+            /// <c>ResumePolicy</c>，它只看**记录本身**（凭证/分享信息）是否齐全，
+            /// 看不到运行时队列。而“同一路径已经有一条在跑的任务”是**运行时**事实，
+            /// 只有界面层知道（读 _tasks）。两者都成立才允许续传。</para>
+            ///
+            /// <para>不这么做就会重演 K7866 那次事故：用户以为在“继续下载”，
+            /// 实际给同一个文件建了第二条任务，两条互相跳过、界面永久停在「下载中」。</para>
+            /// </summary>
+            public void MarkLiveConflict()
+            {
+                if (!CanResumeValue) return;
+                CanResumeValue = false;
+                BadgeText = "正在下载中";
+                TipText = "同一个文件已经在下载队列里了，不能重复续传。\n\n"
+                    + "重复添加会让两条任务争抢同一个文件（后一条会被跳过），"
+                    + "还可能让进度记录互相覆盖。\n\n"
+                    + "想重新下：先到「任务」页把那条任务暂停或取消，再回这里续传。";
+                string size = (Task != null && Task.Size > 0) ? "   " + Util.FormatSize(Task.Size) : "";
+                Display = FileName + size + "   （正在下载中）";
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CanResume)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(BadgeText)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Display)));
+            }
 
             public event PropertyChangedEventHandler PropertyChanged;
 

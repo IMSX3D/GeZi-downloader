@@ -104,6 +104,46 @@ namespace GeZi
         }
 
         /// <summary>
+        /// 入队去重：**目标路径 + 大小**都相同的活动任务已存在时返回 true。
+        ///
+        /// <para>为什么按“路径 + 大小”而不是只看路径：同一路径、大小也相同，
+        /// 基本可以断定就是同一个源文件（换个源文件几乎不可能字节数一模一样）。
+        /// 只看路径会误伤「用户确实想用同名文件覆盖」的场景；只看大小又太宽。</para>
+        ///
+        /// <para>为什么需要它：<see cref="PathUtil.UniquePath"/> 遇到已存在的同名文件会
+        /// 自动改名成「名称 (1)」，于是“同一文件重复入队”不会报错，而是**默默地多下
+        /// 一份**（这次 K7866 就是同一个 part 被加了两次任务）。这里在入队前先拦一道，
+        /// 明确告诉用户“这个文件已经在队列里了”，而不是悄悄改名。</para>
+        /// </summary>
+        private bool HasLiveDuplicateDest(string dest, long size)
+        {
+            if (string.IsNullOrEmpty(dest)) return false;
+            string key;
+            try { key = System.IO.Path.GetFullPath(dest); }
+            catch { key = dest; }
+            try
+            {
+                foreach (var t in _tasks)
+                {
+                    if (t == null || t.Job == null) continue;
+                    var st = t.State;
+                    if (st == JobState.Completed || st == JobState.Failed || st == JobState.Cancelled)
+                        continue;
+                    string other;
+                    try { other = System.IO.Path.GetFullPath(t.Job.Dest); }
+                    catch { other = t.Job.Dest; }
+                    if (!string.Equals(other, key, StringComparison.OrdinalIgnoreCase)) continue;
+                    long otherSize = t.Job.Pending != null ? t.Job.Pending.Size : 0;
+                    // 任一方大小未知时退化成“只看路径”，宁可多拦一次也别多下一份。
+                    if (size <= 0 || otherSize <= 0 || otherSize == size)
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>
         /// 是否还有**别的**「活着的」任务引用同一个本地路径。
         /// <para>用于两处安全判定：①续传批添加任务前，避免同一路径出现第二条任务；
         /// ②「删除并移除」删本地文件前，避免把别人正在写的文件一起删掉
@@ -523,6 +563,22 @@ namespace GeZi
             //  → 换成**真正的复选框**：默认全部不勾，勾选态与按钮可用性直接联动。
             var wrappers = new List<PendingRow>();
             foreach (var p in all) wrappers.Add(new PendingRow(p));
+
+            // 🚨 2026-11-29：同路径已有「活任务」时，这条记录不允许再点续传。
+            //
+            // 现场事故（K7866.part11 / part13）：文件正在下载中，用户又在这个面板里
+            // 点了「继续下载」→ 同一个 Dest 出现两条任务 → 调度器的同路径互斥把
+            // 后进来的那条判成「已跳过：同一文件正在下载中」，而先进来的那条
+            // 收尾事件再也回不到任务列表，界面永久停在「下载中」，
+            // 且两份续传记录互相覆盖，最终落盘数据与位图不一致。
+            //
+            // 这里只是**界面层**的防呆（复选框置灰 + 徽章说明）；
+            // 真正的兜底仍在 DownloadScheduler._activeDests 与入队去重里。
+            foreach (var w in wrappers)
+            {
+                if (w.CanResume && w.Task != null && HasOtherLiveTaskForDest(w.Task.Dest, null))
+                    w.MarkLiveConflict();
+            }
 
             // 2026-11-05：按「今天 / 昨天 / 更早」分组。
             //   · wrappers 保持全量平铺，按钮统计/勾选状态仍按它算，不受分组影响；
