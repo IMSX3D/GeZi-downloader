@@ -1881,6 +1881,54 @@ public class DownloadService : AbstractDownloadService
             // 它没有哈希时只会返回 Skip，但保留了「将来网盘开始返回哈希」的升级路径。
         }
 
+        // 🚨🚨 2026-11-29（P0）：没有哈希时，**不能**只凭「分片覆盖 + 长度」就宣称完成。
+        //
+        // 现场事故（K7866.part11/part13）：分片位图说 100% 覆盖、文件长度也对，
+        // 但文件里确实有坏块 —— 整套 25 卷 RAR 用 7-Zip 测出 2 个成员 CRC 失败。
+        // 旧行为是「覆盖通过 → validator Skip → 报『快速校验通过（未校验哈希）』」，
+        // 等于把「没查」说成了「查过」。
+        //
+        // 现在：无哈希时**回读首/中/尾若干段**与服务器逐字节比对。
+        //   · 有不一致 → 判失败（真损坏，让用户重下/续传，别把坏文件当成品）；
+        //   · 一致     → 明确写「抽样逐字节一致」，不再含糊其辞；
+        //   · 取样失败 → 如实标「未校验内容」，绝不写成「通过」。
+        // 这段只走一次、预算 12 秒（见 CrossCheckAsync），对整批下载的耗时影响可控。
+        if (expect.Sha256 == null && expect.Sha1 == null && expect.Md5 == null)
+        {
+            RefreshExtraReceivedBytes();
+            SchedulePhase("正在抽查文件内容…");
+            int check = CrossCheckUnverified;
+            try
+            {
+                check = await CrossCheckAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                check = CrossCheckUnverified;
+            }
+            finally
+            {
+                CancelScheduledPhase();
+                Package.Phase = null;
+            }
+
+            if (check == CrossCheckDamaged)
+            {
+                return VerifyOutcome.Fail("",
+                    "内容校验失败：抽样回读发现本地数据与服务器不一致（有分片写坏了）。"
+                    + "请重新下载这个文件（续传会把坏块补上）。");
+            }
+            if (check == CrossCheckMatched)
+            {
+                VerifyOutcome sampled = VerifyOutcome.Pass("抽样回读");
+                sampled.Message = "内容校验通过（分片覆盖完整 + 首/中/尾抽样逐字节一致）";
+                return sampled;
+            }
+            return VerifyOutcome.Skip(
+                "未校验内容（网盘接口没给哈希，抽样回读也没取到远端样本）："
+                + "分片覆盖与文件长度已核对完整，但内容没有和服务器逐字节比对过");
+        }
+
         try
         {
             return await validator.VerifyAsync(Package.FileName, expect, CancellationToken.None).ConfigureAwait(false);
