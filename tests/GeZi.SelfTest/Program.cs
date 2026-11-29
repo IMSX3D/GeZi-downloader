@@ -144,6 +144,7 @@ namespace GeZi.SelfTest
     Run("log_redactor", TestLogRedactor);
         Run("pending_canresume", TestPendingCanResume);
         Run("part_series_check", TestPartSeriesCheck);
+        Run("file_verifier", TestFileVerifier);
             }
             catch (Exception ex)
             {
@@ -253,6 +254,49 @@ namespace GeZi.SelfTest
             Check("part.unknown_size_silent",
                 !unknown.Any(i => i.Kind == PartSeriesIssueKind.SizeMismatch),
                 string.Join(" | ", unknown.Select(i => i.Message).ToArray()));
+        }
+
+
+        private static void TestFileVerifier()
+        {
+            string f = Path.Combine(_tmp, "verify.bin");
+            byte[] data = new byte[1024];
+            for (int i = 0; i < data.Length; i++) data[i] = (byte)(i * 7 + 3);
+            File.WriteAllBytes(f, data);
+
+            string md5;
+            using (var h = System.Security.Cryptography.MD5.Create())
+            {
+                byte[] d = h.ComputeHash(data);
+                var sb = new System.Text.StringBuilder();
+                foreach (byte b in d) sb.Append(b.ToString("x2"));
+                md5 = sb.ToString();
+            }
+
+            // 1) 哈希一致 → 通过且「真的验过」
+            var ok = FileVerifier.VerifyAsync(f, data.Length, md5, null, null, null, null)
+                .GetAwaiter().GetResult();
+            Check("verify.hash_match", ok.Ok && ok.Verified, ok.Message);
+
+            // 2) 哈希不一致 → 失败且「真的验过」
+            var bad = FileVerifier.VerifyAsync(f, data.Length, new string('0', 32), null, null, null, null)
+                .GetAwaiter().GetResult();
+            Check("verify.hash_mismatch", !bad.Ok && bad.Verified, bad.Message);
+
+            // 3) 没有哈希也没有直链 → 不判失败，但必须明确「没验」
+            var unknown = FileVerifier.VerifyAsync(f, data.Length, null, null, null, null, null)
+                .GetAwaiter().GetResult();
+            Check("verify.no_hash_is_unverified", unknown.Ok && !unknown.Verified, unknown.Message);
+
+            // 4) 文件不存在 → 失败
+            var missing = FileVerifier.VerifyAsync(Path.Combine(_tmp, "nope.bin"), 1, md5, null, null, null, null)
+                .GetAwaiter().GetResult();
+            Check("verify.missing_file", !missing.Ok, missing.Message);
+
+            // 5) 长度对不上 → 失败（且这属于「验过」）
+            var len = FileVerifier.VerifyAsync(f, data.Length + 1, md5, null, null, null, null)
+                .GetAwaiter().GetResult();
+            Check("verify.length_mismatch", !len.Ok && len.Verified, len.Message);
         }
 
 

@@ -1225,6 +1225,18 @@
                                                       StrokeLineJoin="Round"/>
                                             </MenuItem.Icon>
                                         </MenuItem>
+                                        <!-- 2026-11-29（P1）：已下载完的文件可以随时复查内容。
+                                             有记录的哈希 → 整文件重算；没有哈希 → 首/中/尾抽样回读。
+                                             结果如实区分「校验通过 / 未校验」，绝不把未校验说成通过。 -->
+                                        <MenuItem x:Name="TaskVerifyItem" Header="校验文件" Click="OnTaskVerify">
+                                            <MenuItem.Icon>
+                                                <Path Data="{StaticResource IconFile}" Stretch="Uniform"
+                                                      Width="14" Height="14"
+                                                      Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.7"
+                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                      StrokeLineJoin="Round"/>
+                                            </MenuItem.Icon>
+                                        </MenuItem>
                                     </ContextMenu>
                                 </ListBox.ContextMenu>
                                 <ListBox.ItemTemplate>

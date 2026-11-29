@@ -541,6 +541,9 @@ namespace GeZi
             _scheduler.Log = LogFromWorker;
             _scheduler.Diagnostics = OnDiagnostics;
             ApplyFusionSettingsToScheduler();
+            // 🚨 2026-11-29（P2-3）：重建本身要留痕 —— 否则下次复盘又只能靠猜。
+            LogDetail("调度器已重建：实例 #" + (_scheduler.GetHashCode() & 0xFFFF)
+                + "，同时下载上限 " + _settings.ConcurrentTasks);
         }
 
 

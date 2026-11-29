@@ -211,6 +211,16 @@ namespace GeZi
             // 且和已经开始的这批不是同一个对象 —— 限流账目会错乱。
             // 抓成局部引用后，本批任务从头到尾只用同一个 scheduler，清晰且安全。
             var scheduler = _scheduler;
+            // 🚨 2026-11-29（P2-3）：把「这一批用的是哪个调度器实例、并发上限多少」写进日志。
+            //   复盘 K7866 那次时，日志里只有一句「下载引擎：融合引擎…」，
+            //   分不清是“同一批打断了”“换了引擎”还是“并发了两个批次”——
+            //   结果我一开始判断成“引擎被重建”，多绕了一大圈。
+            //   加这一行之后，同一次会话里 instance 号不变 = 没换引擎。
+            LogDetail(string.Format(
+                "批次开始：{0} 个任务，调度器实例 #{1}，同时下载上限 {2}",
+                jobs != null ? jobs.Count : 0,
+                scheduler != null ? (scheduler.GetHashCode() & 0xFFFF) : -1,
+                _settings != null ? _settings.ConcurrentTasks : 0));
             System.Threading.Interlocked.Increment(ref _batchRunningCount);
             // 新任务已入队 → 合并按钮立刻切成「暂停全部」（不用等第一次进度上报）
             UpdatePauseAllButton(force: true);
@@ -593,12 +603,100 @@ namespace GeZi
             TaskPlayItem.Visibility = list.Any(x => x.CanPlay)
                 ? Visibility.Visible : Visibility.Collapsed;
 
+            // 「校验文件」：只对**本地文件还在**的任务显示。
+            // 完成/失败/取消都可能留着文件，所以不按状态筛，按文件在不在筛
+            //（失败的任务文件通常是半成品，但用户也可能想确认它到底坏在哪）。
+            bool anyVerifiable = list.Any(x => x.Job != null
+                && !string.IsNullOrEmpty(x.Job.Dest) && File.Exists(x.Job.Dest));
+            TaskVerifyItem.Visibility = anyVerifiable ? Visibility.Visible : Visibility.Collapsed;
+
             // 分隔条跟着上下的可见性走，避免出现「连续两条横线」或「末尾一条横线」。
             // 2026-11-01：「仅移除记录」及其专属分隔线 TaskMenuSep2 已删除，
             // 现在只剩 TaskMenuSep1 一条，用来隔开「终止类操作」与「打开类操作」。
             TaskMenuSep1.Visibility = (TaskPlayItem.Visibility == Visibility.Visible
-                                       || TaskCancelItem.Visibility == Visibility.Visible)
+                                       || TaskCancelItem.Visibility == Visibility.Visible
+                                       || TaskVerifyItem.Visibility == Visibility.Visible)
                 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+
+        /// <summary>
+        /// 右键「校验文件」：把已落盘的文件重新验一遍。
+        ///
+        /// <para>两条判据（见 <see cref="FileVerifier"/>）：任务记录里有哈希就整文件重算；
+        /// 没有哈希就用新取的直链做首/中/尾抽样回读。**两者都做不了时如实说「未校验」**，
+        /// 绝不像旧版那样把「没查」显示成「通过」。</para>
+        ///
+        /// <para>跑在 UI 线程的 async 里但内部全用 Task.Run/异步 IO，不会卡死界面；
+        /// 期间用 <see cref="SetBusy"/> 把顶部按钮置灰，避免用户同时点下载。</para>
+        /// </summary>
+        private async void OnTaskVerify(object sender, RoutedEventArgs e)
+        {
+            var list = TasksFromMenu(sender);
+            if (list.Count == 0) return;
+
+            var targets = list.Where(x => x.Job != null
+                && !string.IsNullOrEmpty(x.Job.Dest) && File.Exists(x.Job.Dest)).ToList();
+            if (targets.Count == 0)
+            {
+                Log("校验文件：选中的任务没有已下载到本地的文件。");
+                return;
+            }
+
+            SetBusy(true);
+            try
+            {
+                foreach (var t in targets)
+                {
+                    DownloadJob job = t.Job;
+                    Log("开始校验：" + job.Name);
+
+                    // 抽样的前提是**一张能用的新直链**：旧链基本都过期了。
+                    // 取不到就当“无法抽样”，仍然可以做本地哈希（如果有）。
+                    string url = null;
+                    if (job.LinkRefresher != null)
+                    {
+                        try { url = await job.LinkRefresher(CancellationToken.None).ConfigureAwait(true); }
+                        catch (Exception ex)
+                        {
+                            LogDetail("[" + job.Name + "] 校验取新直链失败：" + ex.Message);
+                        }
+                    }
+
+                    var headers = new Dictionary<string, string>();
+                    if (!string.IsNullOrEmpty(job.Cookie)) headers["Cookie"] = job.Cookie;
+                    if (!string.IsNullOrEmpty(job.UserAgent)) headers["User-Agent"] = job.UserAgent;
+                    if (!string.IsNullOrEmpty(job.Referer)) headers["Referer"] = job.Referer;
+                    if (!string.IsNullOrEmpty(job.Origin)) headers["Origin"] = job.Origin;
+                    if (job.ExtraHeaders != null)
+                        foreach (var kv in job.ExtraHeaders) headers[kv.Key] = kv.Value;
+
+                    long size = job.Pending != null ? job.Pending.Size : 0;
+                    VerifyResult r;
+                    try
+                    {
+                        r = await FileVerifier.VerifyAsync(job.Dest, size,
+                            job.Md5, job.Sha1, job.Sha256, url, headers, CancellationToken.None)
+                            .ConfigureAwait(true);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("校验出错：" + job.Name + " — " + ex.Message);
+                        continue;
+                    }
+
+                    string flat = (r.Message ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+                    if (r.Verified && r.Ok) Log("校验通过：" + job.Name + " — " + flat);
+                    else if (!r.Ok) Log("校验失败：" + job.Name + " — " + flat);
+                    else Log("未校验：" + job.Name + " — " + flat);
+                    if (!string.IsNullOrEmpty(r.Details))
+                        LogDetail("[" + job.Name + "] " + r.Details);
+                }
+            }
+            finally
+            {
+                SetBusy(false);
+            }
         }
 
 
