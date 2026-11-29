@@ -1530,6 +1530,27 @@ namespace GeZi.Providers.Quark
                 _keepAliveFails++;
                 if (_keepAliveFails >= KeepAliveFailThreshold)
                 {
+                    // 🚨🚨 2026-11-29（P2）：报「登录已过期」之前，先做一次**轻量探活**。
+                    //
+                    // 现场（K7866 那次）：15:32 心跳连续失败 → 界面红字「登录已过期」，
+                    // 但同一份 Cookie 拿去调夸克接口仍然 200，用户其实一直是登录状态。
+                    // 原因是心跳走的是 ListDir（较重、会被限流/被 CDN 抖动打到），
+                    // 而它一失败就被当成了「账号失效」——误报会让用户白扫一次码。
+                    //
+                    // QuickValidateAsync 本身对网络错误是**宽容**的（两次都网络失败 →
+                    // 保守视为仍有效），所以这里可以放心用它当"第二意见"：
+                    //   · 探活说还活着 → 只把失败计数清零，继续保活，不改界面；
+                    //   · 探活也明确失效（401/412） → 才真的报过期。
+                    bool alive = false;
+                    try { alive = await QuickValidateAsync().ConfigureAwait(false); }
+                    catch { alive = false; }
+
+                    if (alive)
+                    {
+                        _keepAliveFails = 0;
+                        return;
+                    }
+
                     StopKeepAlive();      // 已经失效了就别再打了
                     try { LoginExpired?.Invoke(); } catch { }
                 }
