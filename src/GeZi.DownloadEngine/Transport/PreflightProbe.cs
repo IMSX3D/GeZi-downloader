@@ -16,6 +16,7 @@
 // 抖动期间多等几百毫秒就能过去，而不是把整个任务判死。
 
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -115,11 +116,12 @@ namespace GeZi.DownloadEngine.Transport
             bool isLiteral,
             CancellationToken cancel)
         {
+            IPAddress[] addrs = null;
             if (!isLiteral)
             {
                 try
                 {
-                    IPAddress[] addrs = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
+                    addrs = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
                     if (addrs == null || addrs.Length == 0)
                     {
                         return "域名解析失败（没有返回任何地址）";
@@ -130,40 +132,104 @@ namespace GeZi.DownloadEngine.Transport
                     return "域名解析失败：" + ShortMessage(ex);
                 }
             }
+            else
+            {
+                IPAddress lit;
+                if (IPAddress.TryParse(host, out lit)) addrs = new[] { lit };
+            }
 
-            TcpClient tcp = null;
+            // 🚨🚨 2026-11-30 修「明明有可用节点却报『无法连接下载服务器』」：
+            //
+            // 现场（K020 那批）：dl-pc-zb.drive.quark.cn 解析出 8 个 IP，其中
+            // 5 个从这台机器**完全不通**（TCP 握手 4 秒超时），3 个 24~80ms 正常。
+            // 旧实现直接把**主机名**交给 TcpClient.ConnectAsync，由系统按它自己的顺序
+            // 逐个试；而我们整体只给 5 秒 —— 第一个地址是死的就必然超时，
+            // 于是「有三个节点好好活着」却被判成「连不上服务器」，任务直接失败。
+            //
+            // 现在：对解析出来的地址**并发各试一次**（每个用自己的短超时），
+            // 任意一个握手成功就算通过。死的地址不再拖累整体判定。
+            if (addrs != null && addrs.Length > 0)
+            {
+                TcpClient winner = await ConnectAnyAsync(addrs, port, cancel).ConfigureAwait(false);
+                if (winner != null)
+                {
+                    try { winner.Close(); } catch { }
+                    return null;
+                }
+                return "连接超时（" + TcpTimeoutMs + " 毫秒内未握手成功，已试 "
+                    + addrs.Length + " 个地址）";
+            }
+
+            // 走到这里只可能是字面量解析失败，按连接失败处理。
+            return "连接失败：地址无效";
+        }
+
+        /// <summary>
+        /// 对一组地址并发握手，返回第一个连上的 <see cref="TcpClient"/>（其余自行关闭）。
+        /// 总预算仍是 <see cref="TcpTimeoutMs"/>：全部失败/超时返回 <c>null</c>。
+        /// </summary>
+        private static async Task<TcpClient> ConnectAnyAsync(
+            IPAddress[] addrs, int port, CancellationToken cancel)
+        {
+            var clients = new List<TcpClient>();
             try
             {
-                tcp = new TcpClient();
-                Task connect = tcp.ConnectAsync(host, port);
-                Task timeout = Task.Delay(TcpTimeoutMs, cancel);
-                Task done = await Task.WhenAny(connect, timeout).ConfigureAwait(false);
-                if (done != connect)
+                var tasks = new List<Task<TcpClient>>(addrs.Length);
+                foreach (IPAddress a in addrs)
                 {
-                    // 超时分支：如果其实是用户取消，就让取消异常正常抛出去。
-                    cancel.ThrowIfCancellationRequested();
-                    return "连接超时（" + TcpTimeoutMs + " 毫秒内未握手成功）";
+                    TcpClient c = new TcpClient(a.AddressFamily);
+                    clients.Add(c);
+                    tasks.Add(ConnectOneAsync(c, a, port, cancel));
                 }
 
-                // 让连接失败的真实异常冒出来（WhenAny 不会抛）。
-                await connect.ConfigureAwait(false);
-                return null;
+                var all = Task.WhenAll(tasks);
+                Task done = await Task.WhenAny(all, Task.Delay(TcpTimeoutMs, cancel)).ConfigureAwait(false);
+                if (done != all)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    return null;   // 总预算用尽
+                }
+
+                // 有人连上就立刻返回；全都失败时返回 null。
+                TcpClient first = null;
+                foreach (var t in tasks)
+                {
+                    if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
+                    {
+                        first = t.Result;
+                        break;
+                    }
+                }
+                return first;
             }
             catch (OperationCanceledException)
             {
                 throw;
             }
-            catch (Exception ex)
+            catch
             {
-                return "连接失败：" + ShortMessage(ex);
+                return null;
             }
-            finally
+        }
+
+        /// <summary>单个地址握手；失败/超时返回 <c>null</c>（不抛异常）。</summary>
+        private static async Task<TcpClient> ConnectOneAsync(
+            TcpClient c, IPAddress addr, int port, CancellationToken cancel)
+        {
+            try
             {
-                if (tcp != null)
+                Task connect = c.ConnectAsync(addr, port);
+                Task done = await Task.WhenAny(connect, Task.Delay(TcpTimeoutMs, cancel)).ConfigureAwait(false);
+                if (done != connect)
                 {
-                    try { tcp.Close(); }
-                    catch { /* 关连接失败无关紧要 */ }
+                    return null;
                 }
+                await connect.ConfigureAwait(false);
+                return c;
+            }
+            catch
+            {
+                return null;
             }
         }
 
