@@ -1015,8 +1015,42 @@ namespace GeZi
         /// 用**已取到的链接**直接建任务入队（不再重新取链）。
         /// 给「获取直链」对话框的「下载这些文件」按钮用。
         /// </summary>
+        /// <summary>
+        /// 分卷连续性预检：缺卷 / 重复卷 / 编号不从 1 开始 / 非末卷大小不一致。
+        ///
+        /// <para>纯提示：结论写进日志（明细用 LogDetail，汇总用 Log），**绝不拦截入队**。
+        /// 判定逻辑在 <see cref="PartSeriesCheck"/>，属于 Core，自测直接覆盖。</para>
+        /// </summary>
+        private void CheckPartSeries(IEnumerable<PartFile> files)
+        {
+            try
+            {
+                var list = files != null ? files.ToList() : new List<PartFile>();
+                if (list.Count < 2) return;
+                var issues = PartSeriesCheck.Analyze(list);
+                if (issues.Count == 0) return;
+                foreach (var i in issues)
+                    LogDetail("[分卷检查] " + i.Message);
+                Log(string.Format("分卷检查：这次要下的文件里有 {0} 处问题（缺卷/大小不一致/重复），"
+                    + "明细见日志；不解决的话解压会失败。", issues.Count));
+            }
+            catch (Exception ex)
+            {
+                // 预检绝不能让“下载”按钮失效。
+                LogDetail("[分卷检查] 跳过（检查本身出错）：" + ex.Message);
+            }
+        }
+
+
         private void StartDownloadFromItems(List<DownloadItem> items)
         {
+            // 🚨 2026-11-29（P1）：入队前先做一次分卷连续性预检。
+            // 分卷包的失败模式是「前面几十卷都白下」：缺一卷、或某一卷没下完整，
+            // 只有解压时才会暴露，用户根本不知道是哪一卷。这里在入队时就把
+            // 「缺哪几卷 / 哪卷大小不对 / 编号不是从 1 开始」写进日志。
+            // 只提示、不拦截 —— 用户可能就是在补下某几卷。
+            CheckPartSeries(items.Where(x => x != null).Select(x => new PartFile(x.Name, x.Size)));
+
             // 🚨 归属判定必须用 DownloadPanKind（分享看 _panKind、我的网盘看 _activeKind）。
             // 以前这里直接用 _panKind，而 _panKind **只在「解析分享」时被赋值**，
             // 「我的网盘」路径从不赋值 ⇒ 恒等于初值 Quark。三个后果：
@@ -1151,6 +1185,10 @@ namespace GeZi
             // 明确告诉用户分片怎么落盘 ——
             // 用户问过「默认不是先下载引擎吗，先下载引擎有没有分片」。
             LogDetail("下载引擎：融合引擎（多连接并发 + 顺序写入单文件，支持断点续传）");
+
+            // 🚨 2026-11-29（P1）：分享/转存这条路径同样先做一次分卷连续性预检。
+            CheckPartSeries(selected.Where(x => x != null && !x.IsDir)
+                .Select(x => new PartFile(x.Name, x.Size)));
 
             SetBusy(true);
             try

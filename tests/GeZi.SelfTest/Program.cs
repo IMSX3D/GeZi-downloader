@@ -18,6 +18,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using GeZi.Core.Api;
@@ -142,6 +143,7 @@ namespace GeZi.SelfTest
     Run("bandwidth_smoothing", TestBandwidthSmoothing);
     Run("log_redactor", TestLogRedactor);
         Run("pending_canresume", TestPendingCanResume);
+        Run("part_series_check", TestPartSeriesCheck);
             }
             catch (Exception ex)
             {
@@ -156,6 +158,103 @@ namespace GeZi.SelfTest
             Console.WriteLine(_failed == 0 ? "SELFTEST_OK" : "SELFTEST_FAILED count=" + _failed);
             return _failed == 0 ? 0 : 1;
         }
+
+        private static void TestPartSeriesCheck()
+        {
+            // ---- 解析：能认出分卷命名，且把「前缀 + 扩展名」当作组名 ----
+            string key;
+            int num;
+            Check("part.parse_rar",
+                PartSeriesCheck.TryParse(@"C:\x\K7866.part11.rar", out key, out num)
+                && key == "k7866.rar" && num == 11, key + "/" + num);
+            Check("part.parse_exe",
+                PartSeriesCheck.TryParse("K7866.part01.exe", out key, out num)
+                && key == "k7866.exe" && num == 1, key + "/" + num);
+            Check("part.parse_not_series",
+                !PartSeriesCheck.TryParse("K7866.rar", out key, out num), key + "/" + num);
+
+            const long G = 3221225472L;
+
+            // ---- 完整的一套：01/02 等长，末卷更小 —— 不应报任何问题 ----
+            var good = PartSeriesCheck.Analyze(new[]
+            {
+                new PartFile("K7866.part01.rar", G),
+                new PartFile("K7866.part02.rar", G),
+                new PartFile("K7866.part03.rar", 740620617L),
+            });
+            Check("part.good_series_silent", good.Count == 0,
+                string.Join(" | ", good.Select(i => i.Message).ToArray()));
+
+            // ---- 缺中间一卷 ----
+            var missing = PartSeriesCheck.Analyze(new[]
+            {
+                new PartFile("K7866.part01.rar", G),
+                new PartFile("K7866.part03.rar", G),
+            });
+            Check("part.detect_missing",
+                missing.Any(i => i.Kind == PartSeriesIssueKind.MissingPart && i.Message.Contains("02")),
+                string.Join(" | ", missing.Select(i => i.Message).ToArray()));
+
+            // ---- 非末卷大小不一致（没下完整的典型症状）----
+            var badSize = PartSeriesCheck.Analyze(new[]
+            {
+                new PartFile("K7866.part01.rar", G),
+                new PartFile("K7866.part02.rar", G / 2),
+                new PartFile("K7866.part03.rar", 740620617L),
+            });
+            Check("part.detect_size_mismatch",
+                badSize.Any(i => i.Kind == PartSeriesIssueKind.SizeMismatch && i.Message.Contains("part02")),
+                string.Join(" | ", badSize.Select(i => i.Message).ToArray()));
+
+            // ---- 同一卷出现两份 ----
+            var dup = PartSeriesCheck.Analyze(new[]
+            {
+                new PartFile("K7866.part01.rar", G),
+                new PartFile("K7866.part02.rar", G),
+                new PartFile("K7866.part02.rar", G),
+            });
+            Check("part.detect_duplicate",
+                dup.Any(i => i.Kind == PartSeriesIssueKind.DuplicatePart),
+                string.Join(" | ", dup.Select(i => i.Message).ToArray()));
+
+            // ---- 编号不从 1 开始 ----
+            var noFirst = PartSeriesCheck.Analyze(new[]
+            {
+                new PartFile("K7866.part03.rar", G),
+                new PartFile("K7866.part04.rar", G),
+            });
+            Check("part.detect_no_first",
+                noFirst.Any(i => i.Kind == PartSeriesIssueKind.NoFirstPart),
+                string.Join(" | ", noFirst.Select(i => i.Message).ToArray()));
+
+            // ---- 普通文件（不是分卷）不应被当成系列，也不该报问题 ----
+            var plain = PartSeriesCheck.Analyze(new[]
+            {
+                new PartFile("movie.mkv", 1024),
+                new PartFile("readme.txt", 10),
+            });
+            Check("part.ignore_plain_files", plain.Count == 0,
+                string.Join(" | ", plain.Select(i => i.Message).ToArray()));
+
+            // ---- 只下了一卷（补下场景）：不拿“缺 1~25”去烦用户 ----
+            var single = PartSeriesCheck.Analyze(new[]
+            {
+                new PartFile("K7866.part11.rar", G),
+            });
+            Check("part.single_part_silent", single.Count == 0,
+                string.Join(" | ", single.Select(i => i.Message).ToArray()));
+
+            // ---- 大小未知（0）时不拿未知当证据 ----
+            var unknown = PartSeriesCheck.Analyze(new[]
+            {
+                new PartFile("K7866.part01.rar", 0),
+                new PartFile("K7866.part02.rar", 0),
+            });
+            Check("part.unknown_size_silent",
+                !unknown.Any(i => i.Kind == PartSeriesIssueKind.SizeMismatch),
+                string.Join(" | ", unknown.Select(i => i.Message).ToArray()));
+        }
+
 
         private static void Run(string name, Action test)
         {
