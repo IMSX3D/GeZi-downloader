@@ -2229,6 +2229,9 @@ public class DownloadService : AbstractDownloadService
             slowGate.OpenAll();
         }
         var slowStartClock = slowGate != null ? System.Diagnostics.Stopwatch.StartNew() : null;
+        // 「整体限速时压住爬坡」的计时/去重标记（P2-1，见下方驱动循环）。
+        var slowStartHoldClock = slowGate != null ? new System.Diagnostics.Stopwatch() : null;
+        bool slowStartHoldLogged = false;
         Task slowStartDriver = null;
         if (slowGate != null)
         {
@@ -2262,6 +2265,34 @@ public class DownloadService : AbstractDownloadService
                         bool healthy = started >= slowGate.Allowed;
                         // 硬超时兜底：CDN 卡住不返回数据时不能无限等，否则下载被慢启动自己卡死。
                         bool timedOut = slowStartClock.ElapsedMilliseconds >= Options.SlowStartMaxWaitMs;
+
+                        // 🚨 2026-11-29（P2-1）：服务端正在**整体限速**时，不要再往上加连接。
+                        //
+                        // 判据与「整体限速」监控完全一致（Options.OverallSlowActive）：
+                        // 它能成立说明「大批连接一起慢」，这时候加线程只会把同一条被限的
+                        // 配额切成更多份，既不会更快，还多一轮握手风暴。
+                        //
+                        // 只**压住爬坡**、不主动降到更低：worker 一旦放行就会跑到底，
+                        // 线程池没有中途回收能力；真正的「降档」要改 worker 池模型，
+                        // 那属于结构性改动，不在这一版里冒险。
+                        // 为避免把爬坡拖死：最多压 3 秒，之后照常放行（超时兜底仍在）。
+                        bool throttled = Options.OverallSlowActive;
+                        if (throttled && !timedOut)
+                        {
+                            if (slowStartHoldClock != null && !slowStartHoldClock.IsRunning)
+                                slowStartHoldClock.Start();
+                            if (slowStartHoldClock != null && slowStartHoldClock.ElapsedMilliseconds < 3000)
+                            {
+                                if (!slowStartHoldLogged)
+                                {
+                                    slowStartHoldLogged = true;
+                                    _logger?.LogInfo("慢启动：检测到服务端整体限速，暂停加连接（最多压 3 秒，"
+                                        + "当前 " + slowGate.Allowed + "/" + slowGate.MaxWorkers + " 路）。");
+                                }
+                                continue;
+                            }
+                        }
+
                         if (healthy || timedOut)
                             slowGate.Advance();
                     }
