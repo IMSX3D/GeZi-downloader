@@ -136,6 +136,23 @@ internal class ChunkDownloader
             _logger?.LogError(error, $"分片 {Chunk.Id} 下载出错，准备重试");
             return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
         }
+        // 🚨🚨 2026-11-30：传输流读取失败（连接被服务端关闭 / 意外 EOF）必须**可重试**。
+        //
+        // 现场：K020.part29 下到 69.7% 时，一条连接被 CDN 关掉，抛的是
+        // `IOException: 无法从传输连接中读取数据: 连接已关闭。`。
+        // 这个异常的类型是 System.IO.IOException、Source 是 "System"，
+        // 既不是 WebException/SocketException，Source 也不在
+        // ExceptionHelper 认的那三个命名空间里 → IsMomentumError()=false
+        // → 落到下面的「致命错误」分支 → **单条连接抖动直接把整个 3GB 任务判死**。
+        //
+        // 为什么这里可以认定是网络而不是磁盘：本引擎的落盘是**异步写**（数据交给
+        // ConcurrentStream 的后台写合并线程），读取循环里不会直接写磁盘；
+        // 磁盘写失败会由落盘层自己抛，不会在这里出现。
+        catch (Exception error) when (Chunk.CanTryAgainOnFailover() && IsNetworkReadError(error))
+        {
+            _logger?.LogError(error, $"分片 {Chunk.Id} 传输连接中断，准备重试");
+            return await ContinueWithDelay(downloadRequest, pause, cancelToken).ConfigureAwait(false);
+        }
         catch (Exception error)
         {
             // Can't handle this exception
@@ -512,6 +529,24 @@ internal class ChunkDownloader
         }
 
         _logger?.LogDebug($"分片 {Chunk.Id} 数据流读取完成");
+    }
+
+    /// <summary>
+    /// 是否是「传输流读取失败」类的 IOException（连接被服务端关闭 / 意外 EOF）。
+    ///
+    /// <para>只认 <see cref="System.IO.IOException"/>：本引擎落盘是异步的，
+    /// 读取循环里不直接写磁盘，所以这里出现 IOException 基本可以断定是网络读失败。</para>
+    /// </summary>
+    private static bool IsNetworkReadError(Exception ex)
+    {
+        Exception e = ex;
+        int guard = 0;
+        while (e != null && guard++ < 6)
+        {
+            if (e is System.IO.IOException) return true;
+            e = e.InnerException;
+        }
+        return false;
     }
 
     private void OnDownloadProgressChanged(DownloadProgressChangedEventArgs e)
